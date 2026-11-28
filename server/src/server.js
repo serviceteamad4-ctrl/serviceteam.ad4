@@ -62,11 +62,12 @@ app.use(cors({
   origin: (origin, callback) => {
     const isLocalFrontend = !origin
       || /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin);
-    // อนุญาต *.onrender.com ทุกตัวไว้เลย เผื่อ FRONTEND_URL ยังตั้งไม่ตรง/ยังไม่ได้ตั้ง จะได้ไม่ล่มเวลา deploy ครั้งแรก
+    // อนุญาต *.onrender.com และ *.pages.dev / *.workers.dev ไว้เลย จะได้ไม่ติด CORS เวลา deploy
     const isOnRender = origin && /^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin);
+    const isOnCloudflare = origin && /^https:\/\/([a-z0-9-]+\.)?(pages|workers)\.dev$/i.test(origin);
     const isConfiguredFrontend = origin && normalizeOrigin(origin) === normalizeOrigin(process.env.FRONTEND_URL);
 
-    callback(null, isLocalFrontend || isOnRender || isConfiguredFrontend);
+    callback(null, isLocalFrontend || isOnRender || isOnCloudflare || isConfiguredFrontend);
   },
   credentials: true,
 }));
@@ -118,21 +119,59 @@ app.get('/api/events', (req, res) => {
   addEventsClient(res);
 });
 
-app.get('/api/requests', async (_req, res) => {
+const bangkokMonthBounds = (monthParam) => {
+  const match = String(monthParam || '').trim().match(/^(\d{4})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  const startIso = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0) - BANGKOK_OFFSET_MS).toISOString();
+  const endIso = new Date(Date.UTC(year, month, 1, 0, 0, 0) - BANGKOK_OFFSET_MS).toISOString();
+  return { startIso, endIso };
+};
+
+app.get('/api/requests/max-ticket', async (_req, res) => {
   try {
+    const { data, error } = await supabase
+      .from('requests')
+      .select('ticket')
+      .not('ticket', 'is', null)
+      .order('createdAt', { ascending: false })
+      .limit(1000);
+    if (error) throw error;
+
+    let maxNumber = 0;
+    for (const row of data || []) {
+      const match = typeof row.ticket === 'string' ? row.ticket.match(/^\D+(\d{1,6})$/) : null;
+      if (match) {
+        const num = Number.parseInt(match[1], 10);
+        if (num > maxNumber) maxNumber = num;
+      }
+    }
+    res.json({ maxNumber });
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to fetch max ticket number', error: String(error) });
+  }
+});
+
+app.get('/api/requests', async (req, res) => {
+  try {
+    const bounds = bangkokMonthBounds(req.query.month);
+    const applyMonthFilter = (q) => (bounds ? q.gte('receivedAt', bounds.startIso).lt('receivedAt', bounds.endIso) : q);
+
     // Supabase คืนได้ครั้งละ 1000 แถว และเซิร์ฟเวอร์ (Render, สหรัฐฯ) กับฐานข้อมูล (เกาหลี) อยู่ไกลกัน
     // ดึงทีละหน้าต่อกันใช้เวลา ~6 วินาที จึงนับจำนวนก่อนแล้วยิงทุกหน้าพร้อมกัน
     const PAGE_SIZE = 1000;
-    const { count, error: countError } = await supabase
-      .from('requests')
-      .select('id', { count: 'exact', head: true });
+    const { count, error: countError } = await applyMonthFilter(
+      supabase.from('requests').select('id', { count: 'exact', head: true }),
+    );
     if (countError) throw countError;
 
     const pageStarts = Array.from({ length: Math.ceil((count || 0) / PAGE_SIZE) }, (_, i) => i * PAGE_SIZE);
     const pages = await Promise.all(pageStarts.map(async (from) => {
-      const { data, error } = await supabase
-        .from('requests')
-        .select(REQUEST_COLUMNS.join(','))
+      const { data, error } = await applyMonthFilter(
+        supabase.from('requests').select(REQUEST_COLUMNS.join(',')),
+      )
         // id เป็นตัวตัดสินลำดับรอง กันแถวที่ receivedAt เท่ากันสลับหน้า (หลุด/ซ้ำ) ระหว่างยิงหลายหน้าพร้อมกัน
         .order('receivedAt', { ascending: false })
         .order('id', { ascending: true })

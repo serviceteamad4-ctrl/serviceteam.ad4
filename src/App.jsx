@@ -132,9 +132,10 @@ const normalizeRequest = (item = {}) => {
   return nextItem;
 };
 
-const readRequests = async () => {
+const readRequests = async (month = '') => {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/requests`);
+    const query = month ? `?month=${encodeURIComponent(month)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/requests${query}`);
     if (!response.ok) {
       throw new Error('Failed to fetch requests');
     }
@@ -142,6 +143,17 @@ const readRequests = async () => {
     return Array.isArray(data) ? data.map(normalizeRequest) : [];
   } catch {
     return [];
+  }
+};
+
+const readMaxTicketNumber = async () => {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/requests/max-ticket`);
+    if (!response.ok) return 0;
+    const data = await response.json();
+    return Number(data?.maxNumber) || 0;
+  } catch {
+    return 0;
   }
 };
 
@@ -155,7 +167,7 @@ const buildTrackingPrefix = (customer = '') => {
 // เลขวิ่งท้ายรันต่อเนื่องกันทั้งระบบ (ไม่ใช่แยกนับใหม่ต่อลูกค้าแต่ละราย) ให้ตรงกับข้อมูลเก่าที่มีอยู่จริง
 // เช่น RIC000010 -> VES000011 -> WOR000012 แม้เปลี่ยนลูกค้าตัวเลขก็ยังนับต่อ ไม่ย้อนกลับไป 000001
 // ไม่นับเลขที่ไม่มีตัวอักษรนำหน้า (เช่น "100004725") เพราะเป็นข้อมูลเพี้ยนที่หลุดเข้ามาก่อนหน้านี้ ไม่ใช่เลขรันจริง
-const generateTrackingNumber = (customer, existingRequests = []) => {
+const generateTrackingNumber = (customer, existingRequests = [], minBaseNumber = 0) => {
   const prefix = buildTrackingPrefix(customer);
   const numbers = existingRequests
     .map((item) => item.ticket)
@@ -164,7 +176,8 @@ const generateTrackingNumber = (customer, existingRequests = []) => {
     .filter(Boolean)
     .map((match) => Number.parseInt(match[1], 10));
 
-  const next = numbers.length ? Math.max(...numbers) + 1 : 1;
+  const maxExisting = numbers.length ? Math.max(...numbers) : 0;
+  const next = Math.max(maxExisting, minBaseNumber) + 1;
   return `${prefix}${String(next).padStart(6, '0')}`;
 };
 
@@ -338,6 +351,11 @@ function App() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [status, setStatus] = useState('ทั้งหมด');
   const [selectedMonth, setSelectedMonth] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit' }).format(new Date()));
+  const selectedMonthRef = useRef(selectedMonth);
+  useEffect(() => {
+    selectedMonthRef.current = selectedMonth;
+  }, [selectedMonth]);
+  const maxTicketRef = useRef(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -362,20 +380,30 @@ function App() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    readMaxTicketNumber().then((num) => {
+      if (num > maxTicketRef.current) maxTicketRef.current = num;
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     const loadRequests = async () => {
       setIsLoading(true);
       setError('');
       try {
-        const nextRequests = await readRequests();
-        setRequests(nextRequests);
+        const nextRequests = await readRequests(selectedMonth);
+        if (!cancelled) setRequests(nextRequests);
       } catch {
-        setError('ไม่สามารถโหลดข้อมูลได้');
+        if (!cancelled) setError('ไม่สามารถโหลดข้อมูลได้');
       } finally {
-        setIsLoading(false);
+        if (!cancelled) setIsLoading(false);
       }
     };
     loadRequests();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMonth]);
 
   // งานที่แจ้งเข้ามาผ่านกลุ่ม LINE แล้วแนบรูปมาหลายรูป รอให้เลือกว่าจะใช้รูปไหน
   const [linePending, setLinePending] = useState([]);
@@ -438,7 +466,7 @@ function App() {
     const refreshFromServer = () => {
       clearTimeout(requestsRefreshTimer.current);
       requestsRefreshTimer.current = setTimeout(async () => {
-        const nextRequests = await readRequests();
+        const nextRequests = await readRequests(selectedMonthRef.current);
         setRequests(nextRequests);
         const opened = selectedRequestRef.current;
         if (opened) {
@@ -476,7 +504,7 @@ function App() {
     if (linePendingCloseRequestId) setLinePendingClosesOpen(false);
     // เลือกปิดแล้วถ้ามีรูปหลายรูป จะกลายเป็นรายการรอเลือกรูป ต้องดึงใหม่
     await refreshLineQueues();
-    setRequests(await readRequests());
+    setRequests(await readRequests(selectedMonthRef.current));
   };
 
   // ระบบเดางานผิด/หาไม่เจอ: พิมพ์เลขงานเอง คืนข้อความ error ถ้าปิดไม่สำเร็จ (ให้หน้าต่างแสดง)
@@ -493,7 +521,7 @@ function App() {
     setLinePendingCloses((prev) => prev.filter((item) => item.id !== pendingId));
     if (linePendingCloseRequestId) setLinePendingClosesOpen(false);
     await refreshLineQueues();
-    setRequests(await readRequests());
+    setRequests(await readRequests(selectedMonthRef.current));
     return null;
   };
 
@@ -511,7 +539,7 @@ function App() {
     });
     setLinePending((prev) => prev.filter((item) => item.id !== pendingId));
     if (linePendingRequestId) setLinePendingOpen(false);
-    setRequests(await readRequests());
+    setRequests(await readRequests(selectedMonthRef.current));
   };
 
   const handleSkipLineImage = async (pendingId) => {
@@ -623,8 +651,15 @@ function App() {
       normalized.receivedAt = new Date().toISOString();
     }
 
-    const nextTicket = normalized.ticket && normalized.ticket.trim() ? normalized.ticket.trim() : generateTrackingNumber(normalized.customer, requests);
+    const nextTicket = normalized.ticket && normalized.ticket.trim()
+      ? normalized.ticket.trim()
+      : generateTrackingNumber(normalized.customer, requests, maxTicketRef.current);
     normalized.ticket = nextTicket;
+    const ticketMatch = nextTicket.match(/^\D+(\d{1,6})$/);
+    if (ticketMatch) {
+      const ticketNum = Number.parseInt(ticketMatch[1], 10);
+      if (ticketNum > maxTicketRef.current) maxTicketRef.current = ticketNum;
+    }
 
     try {
       const saved = await persist(normalized, untouchedKeys);
