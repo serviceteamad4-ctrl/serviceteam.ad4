@@ -1,0 +1,19 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "serviceteam-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "images": {
+    "binding": "IMAGES"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "LINE_STATE",
+      "id": "66182da3e3a945f5950373e42248934f"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

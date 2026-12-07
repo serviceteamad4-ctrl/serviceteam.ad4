@@ -2,6 +2,7 @@
 import Swal from 'sweetalert2';
 import { jsPDF } from 'jspdf';
 import Dashboard from './Dashboard.jsx';
+import WeeklyDashboard from './WeeklyDashboard.jsx';
 import SupplierTracking from './SupplierTracking.jsx';
 import RequestDetail from './RequestDetail.jsx';
 import FilterPanel from './FilterPanel.jsx';
@@ -457,11 +458,13 @@ function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // เปิด/ปิด/ย้ายงานผ่าน LINE เกิดที่ฝั่งเซิร์ฟเวอร์ หน้าจอที่เปิดทิ้งไว้จะอัปเดตเองทันที
-  // เซิร์ฟเวอร์ยิง SSE event "requests-changed" ทุกครั้งที่ข้อมูลเปลี่ยน ไม่ต้องกดรีเฟรชเอง
+  // เปิด/ปิด/ย้ายงานผ่าน LINE หรือจากเครื่องอื่น หน้าจอที่เปิดทิ้งไว้จะอัปเดตเองอัตโนมัติ
+  // เช็ค version จากเซิร์ฟเวอร์ทุก 4 วินาที (เฉพาะตอนเปิดแท็บอยู่) ถ้าไม่รองรับ /api/version จะ fallback ไปใช้ SSE
   useEffect(() => {
     if (!API_BASE_URL) return undefined;
-    const source = new EventSource(`${API_BASE_URL}/api/events`);
+    let cancelled = false;
+    let lastVersion = null;
+    let fallbackSource = null;
 
     const refreshFromServer = () => {
       clearTimeout(requestsRefreshTimer.current);
@@ -474,23 +477,59 @@ function App() {
           if (fresh) setSelectedRequest(fresh);
         }
         refreshLineQueues();
-      }, 400);
+      }, 300);
     };
 
-    source.addEventListener('requests-changed', refreshFromServer);
-    // EventSource เชื่อมต่อใหม่เองเมื่อขาดการเชื่อมต่อ (เช่นเซิร์ฟเวอร์รีสตาร์ท)
-    // ตอนเชื่อมใหม่ให้ดึงข้อมูลชดเชยของที่เปลี่ยนไประหว่างขาดการเชื่อมต่อ
-    let isFirstOpen = true;
-    source.onopen = () => {
-      if (isFirstOpen) {
-        isFirstOpen = false;
-        return;
-      }
-      refreshFromServer();
+    const startSseFallback = () => {
+      if (fallbackSource || cancelled) return;
+      fallbackSource = new EventSource(`${API_BASE_URL}/api/events`);
+      fallbackSource.addEventListener('requests-changed', refreshFromServer);
+      let isFirstOpen = true;
+      fallbackSource.onopen = () => {
+        if (isFirstOpen) {
+          isFirstOpen = false;
+          return;
+        }
+        refreshFromServer();
+      };
     };
+
+    const checkVersion = async () => {
+      if (cancelled || fallbackSource || document.visibilityState === 'hidden') return;
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/version`, { cache: 'no-store' });
+        if (res.status === 404) {
+          startSseFallback();
+          return;
+        }
+        if (!res.ok) return;
+        const { version } = await res.json();
+        if (lastVersion === null) {
+          lastVersion = version;
+        } else if (version !== lastVersion) {
+          lastVersion = version;
+          refreshFromServer();
+        }
+      } catch {
+        // เงียบไว้ รอรอบถัดไป
+      }
+    };
+
+    checkVersion();
+    const interval = setInterval(checkVersion, 4000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkVersion();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', checkVersion);
+
     return () => {
+      cancelled = true;
+      clearInterval(interval);
       clearTimeout(requestsRefreshTimer.current);
-      source.close();
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', checkVersion);
+      if (fallbackSource) fallbackSource.close();
     };
   }, []);
 
@@ -523,6 +562,19 @@ function App() {
     await refreshLineQueues();
     setRequests(await readRequests(selectedMonthRef.current));
     return null;
+  };
+
+  const handleCreateAndCloseLine = async (pendingId, jobType, customer, location) => {
+    const response = await fetch(`${API_BASE_URL}/api/line/pending-closes/${pendingId}/choose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ createNew: true, jobType, customer, location }),
+    });
+    if (!response.ok) return;
+    setLinePendingCloses((prev) => prev.filter((item) => item.id !== pendingId));
+    if (linePendingCloseRequestId) setLinePendingClosesOpen(false);
+    await refreshLineQueues();
+    setRequests(await readRequests(selectedMonthRef.current));
   };
 
   const handleDismissLineClose = async (pendingId) => {
@@ -778,6 +830,9 @@ function App() {
           <button className={`nav-item ${view === 'reports' ? 'active' : ''}`} onClick={() => setView('reports')} title="รายงานและสถิติ ประจำวัน">
             <span className="nav-icon"><IconReports /></span> <span className="nav-label">รายงานและสถิติ ประจำวัน</span>
           </button>
+          <button className={`nav-item ${view === 'weekly' ? 'active' : ''}`} onClick={() => setView('weekly')} title="สรุปรายสัปดาห์ (Top 10)">
+            <span className="nav-icon"><IconReports /></span> <span className="nav-label">สรุปรายสัปดาห์</span>
+          </button>
           <button className={`nav-item ${view === 'suppliers' ? 'active' : ''}`} onClick={() => setView('suppliers')} title="ติดตามงานซัพ">
             <span className="nav-icon"><IconSuppliers /></span> <span className="nav-label">ติดตามงานซัพ</span>
           </button>
@@ -842,6 +897,7 @@ function App() {
               : (linePendingClosesFuzzyOnly ? fuzzyCloses : normalCloses)}
             onChoose={handleChooseLineClose}
             onChooseTicket={handleChooseLineCloseByTicket}
+            onCreateAndClose={handleCreateAndCloseLine}
             onDismiss={handleDismissLineClose}
             onClose={() => setLinePendingClosesOpen(false)}
           />
@@ -914,6 +970,8 @@ function App() {
           )
         ) : view === 'suppliers' ? (
           <SupplierTracking />
+        ) : view === 'weekly' ? (
+          <WeeklyDashboard apiBaseUrl={API_BASE_URL} />
         ) : (
           <Dashboard requests={requests} />
         )}
@@ -1535,12 +1593,32 @@ export function FileField({ name, label, value, onChange }) {
     reader.readAsDataURL(file);
   });
 
+  const convertImageToWebp = async (file) => {
+    if (!file || file.type === 'image/webp' || file.type === 'image/svg+xml') return file;
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close?.();
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82));
+      if (!blob || blob.size >= file.size) return file;
+      const webpName = String(file.name || 'image').replace(/\.[^./\\]+$/, '') + '.webp';
+      return new File([blob], webpName, { type: 'image/webp' });
+    } catch {
+      return file;
+    }
+  };
+
   const uploadOne = async (file) => {
-    const base64 = await readBase64(file);
+    const prepared = await convertImageToWebp(file);
+    const base64 = await readBase64(prepared);
     const response = await fetch(`${API_BASE_URL}/api/upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: base64, fileName: `${Date.now()}-${file.name}`, bucket: 'service-desk-images' }),
+      body: JSON.stringify({ file: base64, fileName: `${Date.now()}-${prepared.name}`, bucket: 'service-desk-images' }),
     });
     if (!response.ok) throw new Error('Upload failed');
     const { url } = await response.json();

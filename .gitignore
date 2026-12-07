@@ -13,8 +13,8 @@ server/.env.local
 dist/
 server/dist/
 
-# locally-stored uploads (fallback storage when Supabase Storage bucket isn't set up)
-server/data/uploads/
+# locally-stored uploads (fallback storage when Supabase Storage bucket isn't set up) + migration backups
+server/data/
 
 # logs
 *.log
@@ -26,3 +26,6 @@ Thumbs.db
 
 # local tooling config
 .claude/
+
+# wrangler local state
+.wrangler/

@@ -154,22 +154,40 @@ app.get('/api/requests/max-ticket', async (_req, res) => {
   }
 });
 
+const bangkokDateRangeBounds = (fromParam, toParam) => {
+  const fromMatch = String(fromParam || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const toMatch = String(toParam || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!fromMatch || !toMatch) return null;
+  const startIso = new Date(Date.UTC(Number(fromMatch[1]), Number(fromMatch[2]) - 1, Number(fromMatch[3]), 0, 0, 0) - BANGKOK_OFFSET_MS).toISOString();
+  const endIso = new Date(Date.UTC(Number(toMatch[1]), Number(toMatch[2]) - 1, Number(toMatch[3]) + 1, 0, 0, 0) - BANGKOK_OFFSET_MS).toISOString();
+  return { startIso, endIso };
+};
+
 app.get('/api/requests', async (req, res) => {
   try {
-    const bounds = bangkokMonthBounds(req.query.month);
-    const applyMonthFilter = (q) => (bounds ? q.gte('receivedAt', bounds.startIso).lt('receivedAt', bounds.endIso) : q);
+    const rangeBounds = bangkokDateRangeBounds(req.query.from, req.query.to);
+    const monthBounds = rangeBounds ? null : bangkokMonthBounds(req.query.month);
+    const applyFilter = (q) => {
+      if (rangeBounds) {
+        return q.gte('receivedAt', rangeBounds.startIso).lt('receivedAt', rangeBounds.endIso);
+      }
+      if (monthBounds) {
+        return q.or(`and(receivedAt.gte.${monthBounds.startIso},receivedAt.lt.${monthBounds.endIso}),and(completedAt.gte.${monthBounds.startIso},completedAt.lt.${monthBounds.endIso})`);
+      }
+      return q;
+    };
 
     // Supabase คืนได้ครั้งละ 1000 แถว และเซิร์ฟเวอร์ (Render, สหรัฐฯ) กับฐานข้อมูล (เกาหลี) อยู่ไกลกัน
     // ดึงทีละหน้าต่อกันใช้เวลา ~6 วินาที จึงนับจำนวนก่อนแล้วยิงทุกหน้าพร้อมกัน
     const PAGE_SIZE = 1000;
-    const { count, error: countError } = await applyMonthFilter(
+    const { count, error: countError } = await applyFilter(
       supabase.from('requests').select('id', { count: 'exact', head: true }),
     );
     if (countError) throw countError;
 
     const pageStarts = Array.from({ length: Math.ceil((count || 0) / PAGE_SIZE) }, (_, i) => i * PAGE_SIZE);
     const pages = await Promise.all(pageStarts.map(async (from) => {
-      const { data, error } = await applyMonthFilter(
+      const { data, error } = await applyFilter(
         supabase.from('requests').select(REQUEST_COLUMNS.join(',')),
       )
         // id เป็นตัวตัดสินลำดับรอง กันแถวที่ receivedAt เท่ากันสลับหน้า (หลุด/ซ้ำ) ระหว่างยิงหลายหน้าพร้อมกัน

@@ -67,8 +67,23 @@ function JobTypePicker({ value, onChange, required }) {
   );
 }
 
-function PendingCloseItem({ item, onChoose, onChooseTicket, onDismiss }) {
+const inferCustomerAndLocation = (fields = {}) => {
+  const rawCustomer = String(fields.customer || '').trim();
+  const rawJobName = String(fields.jobName || '').trim();
+  const rawLocation = String(fields.location || '').trim();
+  if (rawCustomer) return { customer: rawCustomer, location: rawLocation || rawJobName };
+  if (/^BMN\b/i.test(rawJobName)) {
+    return { customer: 'BMN', location: rawLocation || rawJobName.replace(/^BMN\s*/i, '').trim() };
+  }
+  return { customer: rawJobName, location: rawLocation };
+};
+
+function PendingCloseItem({ item, onChoose, onChooseTicket, onCreateAndClose, onDismiss }) {
   const [jobType, setJobType] = useState(JOB_TYPES.includes(item.fields?.jobType) ? item.fields.jobType : (item.fields?.jobType === 'แนะนำ' ? 'รีโมท' : ''));
+  const inferred = inferCustomerAndLocation(item.fields);
+  const [newCustomer, setNewCustomer] = useState(inferred.customer);
+  const [newLocation, setNewLocation] = useState(inferred.location);
+  const [creatingNew, setCreatingNew] = useState(false);
   const fuzzy = Boolean(item.fields?.fuzzy);
   const needJobType = Boolean(item.fields?.needJobType);
   const blocked = !jobType;
@@ -106,7 +121,7 @@ function PendingCloseItem({ item, onChoose, onChooseTicket, onDismiss }) {
         {fuzzy
           ? (item.candidates.length > 0
             ? 'ข้อความนี้ไม่มีเลขงาน ระบบเดางานที่ใกล้เคียงให้ — งานที่ถูกคืองานไหน?'
-            : 'ข้อความนี้ไม่มีเลขงาน และระบบหางานที่ใกล้เคียงไม่เจอ ใส่เลขงานด้านล่างเพื่อปิด')
+            : 'ไม่พบงานที่เปิดค้างอยู่ — กดยืนยันเปิดงานใหม่จากรายละเอียดนี้ หรือใส่เลขงานด้านล่างเพื่อปิด')
           : needJobType ? 'งานที่จะปิด:' : `มีงานค้างตรงกัน ${item.candidates.length} งาน เลือกงานที่จะปิด:`}
       </p>
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '8px', marginBottom: '10px' }}>
@@ -133,12 +148,49 @@ function PendingCloseItem({ item, onChoose, onChooseTicket, onDismiss }) {
         ))}
       </div>
       <TicketInput disabled={blocked} onSubmit={(ticket) => onChooseTicket(item.id, ticket, jobType)} />
-      <button type="button" className="secondary-btn" onClick={() => onDismiss(item.id)}>ไม่ปิดงานไหน (แจ้งผิด)</button>
+      {fuzzy && (
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+          <input
+            type="text"
+            value={newCustomer}
+            onChange={(event) => setNewCustomer(event.target.value)}
+            placeholder="ชื่อลูกค้า (ถ้าเปิดงานใหม่)"
+            style={{ flex: '1 1 160px', height: '36px', border: '1px solid #dfe6e4', borderRadius: '8px', padding: '0 10px', color: '#18242b' }}
+          />
+          <input
+            type="text"
+            value={newLocation}
+            onChange={(event) => setNewLocation(event.target.value)}
+            placeholder="สถานที่ (ถ้าเปิดงานใหม่)"
+            style={{ flex: '1 1 200px', height: '36px', border: '1px solid #dfe6e4', borderRadius: '8px', padding: '0 10px', color: '#18242b' }}
+          />
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        {fuzzy && (
+          <button
+            type="button"
+            className="primary-btn"
+            disabled={blocked || creatingNew}
+            onClick={async () => {
+              setCreatingNew(true);
+              try {
+                await onCreateAndClose(item.id, jobType, newCustomer, newLocation);
+              } finally {
+                setCreatingNew(false);
+              }
+            }}
+          >
+            {creatingNew ? 'กำลังเปิดและปิดงาน...' : 'ยืนยันเปิดงานใหม่และปิดงานนี้เลย'}
+          </button>
+        )}
+        <button type="button" className="secondary-btn" onClick={() => onDismiss(item.id)}>ไม่ปิดงานไหน (แจ้งผิด)</button>
+      </div>
     </div>
   );
 }
 
-export default function LinePendingCloses({ items, onChoose, onChooseTicket, onDismiss, onClose }) {
+export default function LinePendingCloses({ items, onChoose, onChooseTicket, onCreateAndClose, onDismiss, onClose }) {
   return (
     <div className="modal" onClick={(event) => event.target === event.currentTarget && onClose()}>
       <div className="modal-panel">
@@ -151,7 +203,7 @@ export default function LinePendingCloses({ items, onChoose, onChooseTicket, onD
           <p style={{ color: '#718087' }}>ไม่มีงานรอยืนยันแล้ว</p>
         ) : (
           items.map((item) => (
-            <PendingCloseItem key={item.id} item={item} onChoose={onChoose} onChooseTicket={onChooseTicket} onDismiss={onDismiss} />
+            <PendingCloseItem key={item.id} item={item} onChoose={onChoose} onChooseTicket={onChooseTicket} onCreateAndClose={onCreateAndClose} onDismiss={onDismiss} />
           ))
         )}
       </div>

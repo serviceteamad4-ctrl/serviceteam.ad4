@@ -308,6 +308,114 @@ const parseUpdateClose = (lines) => {
   };
 };
 
+// รายงานปิดงานแบบมี Case ID (ไม่มีคำว่า "แจ้งปิดงาน") เช่น
+//   ชื่องาน: True Shop Central Bangna / เลข Case ID : CASE-4219 / วันที่ดำเนินการเสร็จสิ้น : 27/11/26
+//   อาการรับแจ้ง : จอดับ / ผลการตรวจสอบ : กล่องคอนโทรลค้าง / รายละเอียดการดำเนินการ : Restart ผ่าน CMS
+//   ผลการดำเนินงาน : เรียบร้อยปกติ / หมายเหตุ: @mention
+// มี "ชื่องาน" + "รายละเอียดการดำเนินการ" + (Case ID / อาการ / ผลการตรวจสอบ / ผลการดำเนินงาน) = ปิดงาน
+// ผลการดำเนินงานเป็น "รอ..." / "ยังไม่..." = ยังไม่จบ ไม่ปิด
+const caseReportKey = (label) => {
+  const l = label.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (/case\s*id|เลข\s*case|^เลขเคส/.test(l)) return 'caseId';
+  if (/^ชื่อ(งาน|ร้าน)/.test(l)) return 'jobName';
+  if (/^(สถานที่|สาขา)/.test(l)) return 'place';
+  if (/^วันที่/.test(l)) return 'date';
+  if (/^เวลา/.test(l)) return 'time';
+  if (/^อาการ/.test(l)) return 'symptom';
+  if (/^(ผลการตรวจสอบ|สาเหตุ)/.test(l)) return 'cause';
+  if (/^ผลการดำเนิน/.test(l)) return 'result';
+  if (/^(รายละเอียด)?การดำเนินการ|^วิธี(การ)?แก้/.test(l)) return 'action';
+  if (/^(ผู้)?ดำเนินการ$|^ช่าง/.test(l)) return 'assignee';
+  if (/^ลักษณะงาน/.test(l)) return 'jobType';
+  if (/^(เกี่ยวกับ)?อุปกรณ์/.test(l)) return 'equipment';
+  return null;
+};
+// มีแต่วันที่ไม่มีเวลา: ใช้วันที่นั้น + เวลาที่ส่งข้อความ (ถ้าเลยเวลาปัจจุบันไปแล้ว = ตอนนี้)
+const dateOnlyCompletedAt = (date, now = new Date()) => {
+  const bangkokNow = new Date(now.getTime() + BANGKOK_OFFSET_MS);
+  const hhmm = `${bangkokNow.getUTCHours()}:${String(bangkokNow.getUTCMinutes()).padStart(2, '0')}`;
+  const iso = parseThaiTime(`${date} ${hhmm}`, now);
+  if (!iso) return null;
+  return new Date(iso).getTime() > now.getTime() ? now.toISOString() : iso;
+};
+const parseCaseReport = (lines) => {
+  const f = {};
+  let current = null;
+  for (const line of lines) {
+    if (line.startsWith('@')) continue;
+    const match = line.match(/^([^:：]{1,30}?)\s*[:：]\s*(.*)$/);
+    if (match) {
+      current = caseReportKey(match[1]);
+      if (current && match[2].trim() && !f[current]) f[current] = match[2].trim();
+      continue;
+    }
+    // บรรทัดอิสระต่อจากหัวข้อ (เขียนหลายบรรทัด) = ค่าของหัวข้อนั้นต่อ
+    if (['action', 'cause', 'symptom'].includes(current)) f[current] = [f[current], line].filter(Boolean).join('\n');
+  }
+  if (!f.jobName || !f.action) return null;
+  if (!(f.caseId || f.symptom || f.cause || f.result)) return null;
+  if (f.result && /^(รอ|ยังไม่|ไม่เรียบร้อย|ไม่ได้|ไม่สำเร็จ)/.test(f.result)) return null;
+  const date = f.date ? f.date.split(/\s*[-–~]\s*/).filter(Boolean).pop() : '';
+  return {
+    kind: 'close',
+    fields: {
+      // ไม่ใส่ customer: ชื่องานเขียนอิสระ ให้หางานที่ใกล้เคียงแล้วคนยืนยันในเว็บ
+      jobName: [f.jobName, f.place].filter(Boolean).join(' '),
+      location: f.place,
+      assignee: f.assignee,
+      jobType: f.jobType,
+      equipment: f.equipment,
+      // อาการ + Case ID ใช้เป็นรายละเอียดงาน ถ้าต้องเปิดงานใหม่แล้วปิดเลย
+      detail: [f.symptom, f.caseId && `Case ID: ${f.caseId}`].filter(Boolean).join('\n') || undefined,
+      action: [f.cause && `ผลการตรวจสอบ: ${f.cause}`, f.action].filter(Boolean).join('\n'),
+      completedAtIso: f.time ? operatorCompletedAt(date, f.time) : (date ? dateOnlyCompletedAt(date) : null),
+    },
+  };
+};
+
+// True "อัพเดตงาน" ที่เขียนผลเป็นประโยคอิสระ (ไม่มีหัวข้อ "วิธีแก้ไข") เช่น
+//   @เปรม อัพเดตงานค่ะ / เลขเคส TT : 1769976 / Name Shop : True Sphere Sky Edition / Code Shop : 80002559
+//   ประสานสาขาเรียบร้อยค่ะ จอกลับมาทำงานปกติแล้วค่ะ / สาเหตุเกิดจาก หน้าสาขาไปปิดสวิตย์จอค่ะ
+// บรรทัดแรกมี "อัพเดตงาน" + มีชื่อ Shop + ประโยคที่บอกว่าเสร็จ (เรียบร้อย/ปกติ/แก้ไขแล้ว) = ปิดงาน
+const UPDATE_JOB_HEADER = /อ[ัะ]?[พป]เด[ทต]\s*(งาน|เคส)/;
+const UPDATE_DONE_WORDS = /เรียบร้อย|ปกติ|แก้ไขแล้ว|ใช้งานได้|สาเหตุ/;
+const UPDATE_NOT_DONE = /ยังไม่|ไม่เรียบร้อย|ไม่ปกติ|รอ(อะไหล่|ช่าง|ดำเนินการ|ลูกค้า|เข้า|ตรวจ|สาขา)/;
+const parseTrueUpdate = (lines) => {
+  if (lines.length < 3 || lines[0].length > 60 || !UPDATE_JOB_HEADER.test(lines[0])) return null;
+  const f = {};
+  const notes = [];
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('@')) continue;
+    const match = line.match(/^([^:：]{1,30}?)\s*[:：]\s*(.*)$/);
+    if (!match) { notes.push(line); continue; } // ประโยคอิสระ = ผลการแก้ไข
+    const label = match[1].replace(/\s+/g, ' ').trim();
+    const value = match[2].trim();
+    if (!value) continue;
+    const key = /^(name\s*shop|ชื่อ\s*shop|shop\s*name|ชื่อร้าน|ชื่อสาขา)$/i.test(label) ? 'shop'
+      : /^(code\s*shop|shop\s*code|รหัส(ร้าน|สาขา|shop))$/i.test(label) ? 'code'
+      : /เคส|case/i.test(label) ? 'caseId'
+      : /^(สาเหตุ|ผลการตรวจสอบ|(วิธี|แนวทาง(การ)?|การ)?แก้(ไข)?(ปัญหา)?|(รายละเอียด)?การดำเนินการ)/.test(label) ? 'note'
+      : /^(เกี่ยวกับ)?อุปกรณ์/.test(label) ? 'equipment'
+      : null;
+    if (key === 'note') notes.push(line);
+    else if (key && !f[key]) f[key] = value;
+  }
+  if (!f.shop || notes.length === 0) return null;
+  const text = notes.join('\n');
+  if (!UPDATE_DONE_WORDS.test(text) || UPDATE_NOT_DONE.test(text)) return null;
+  return {
+    kind: 'close',
+    fields: {
+      customer: 'True',
+      location: f.shop,
+      jobName: f.shop,
+      equipment: f.equipment,
+      detail: [f.caseId && `เลขเคส TT: ${f.caseId}`, f.code && `Code Shop: ${f.code}`].filter(Boolean).join('\n') || undefined,
+      action: text,
+    },
+  };
+};
+
 // คืนค่า { kind: 'open' | 'close', fields } หรือ null ถ้าไม่ใช่คำสั่ง
 export const parseLineMessage = (text) => {
   const lines = String(text || '').split('\n').map((line) => line.trim()).filter(Boolean);
@@ -317,7 +425,7 @@ export const parseLineMessage = (text) => {
   if (lines[0].startsWith(TRIGGER_WORD)) kind = 'open';
   else if (lines[0].startsWith(CLOSE_TRIGGER_WORD)) kind = 'close';
   else if (lines[0].startsWith(MOVE_TRIGGER_WORD)) return { kind: 'move', fields: parseMoveMessage(lines) };
-  if (!kind) return parseUpdateClose(lines) || parseTrueCase(lines) || parseOperatorReport(lines);
+  if (!kind) return parseUpdateClose(lines) || parseTrueCase(lines) || parseOperatorReport(lines) || parseCaseReport(lines) || parseTrueUpdate(lines);
 
   const fields = {};
   for (const line of lines.slice(1)) {
@@ -429,6 +537,56 @@ const createRequestFromFields = async (fields) => {
   return data;
 };
 
+const resolveCustomerAndLocation = (fields) => {
+  const rawCustomer = String(fields.customer || '').trim();
+  const rawJobName = String(fields.jobName || '').trim();
+  const rawLocation = String(fields.location || '').trim();
+  if (rawCustomer) {
+    return { customer: rawCustomer, location: rawLocation || rawJobName || null };
+  }
+  if (/^BMN\b/i.test(rawJobName)) {
+    const stripped = rawJobName.replace(/^BMN\s*/i, '').trim();
+    return { customer: 'BMN', location: rawLocation || stripped || null };
+  }
+  return { customer: rawJobName, location: rawLocation || null };
+};
+
+const createAndCloseRequestFromFields = async (fields, completedAt) => {
+  const { customer, location } = resolveCustomerAndLocation(fields);
+  const ticket = await generateTicketNumber(customer);
+  const finalJobType = CLOSE_JOB_TYPES.includes(fields.jobType)
+    ? fields.jobType
+    : (fields.vehicle ? 'แก้ไขหน้างาน' : 'รีโมท');
+  const { data, error } = await supabase
+    .from('requests')
+    .insert({
+      customer,
+      ticket,
+      ref: 'P1',
+      source: 'ไลน์',
+      location,
+      site: fields.site || null,
+      contact: fields.contact || null,
+      phone: fields.phone || null,
+      description: fields.detail || fields.action || null,
+      assignee: fields.assignee || null,
+      action: fields.action || null,
+      equipment: fields.equipment || guessEquipment(fields.action),
+      vehicle: fields.vehicle || null,
+      status: 'เรียบร้อยปกติ',
+      jobType: finalJobType,
+      ma: 'N',
+      receivedAt: completedAt,
+      completedAt,
+    })
+    .select()
+    .single();
+  if (error) throw error;
+  broadcastRequestsChanged();
+  triggerBmnSync(data);
+  return data;
+};
+
 // งานที่ยังไม่ปิดทั้งหมดของลูกค้า (+ สถานที่ ถ้าระบุมา) เรียงจากแจ้งล่าสุด
 const findOpenRequests = async (fields) => {
   const { data, error } = await supabase
@@ -523,6 +681,10 @@ const queuePendingClose = async (candidates, fields, completedAt, groupKey, extr
       fields: {
         customer: fields.customer || null,
         location: fields.location || null,
+        site: fields.site || null,
+        contact: fields.contact || null,
+        phone: fields.phone || null,
+        detail: fields.detail || null,
         jobName: fields.jobName || null,
         assignee: fields.assignee || null,
         action: fields.action || null,
@@ -576,9 +738,13 @@ const closeRequestFromFields = async (fields, groupKey, rawText) => {
   }
 
   // ไม่มีเลขงาน และชื่อไม่ตรงเป๊ะ (เช่นเขียนแบบอิสระ "ชื่องาน: True Shop The Mall Ngamwongwan 6FL.")
-  // ไม่ปิดเอง: หางานที่ใกล้เคียงที่สุดแล้วให้คนยืนยันในเว็บ แม้จะหาไม่เจอเลยก็แจ้งให้ใส่เลขงานเอง
+  // ส่งให้คนยืนยันในเว็บเสมอ (เลือกงานที่เปิดค้าง หรือกดยืนยันเปิดงานใหม่และปิดงานเลย)
   const similar = await findSimilarOpenRequests(fields);
-  return queuePendingClose(similar, fields, completedAt, groupKey, { fuzzy: true, rawText: String(rawText || '').slice(0, 1500) });
+  return queuePendingClose(similar, fields, completedAt, groupKey, {
+    fuzzy: true,
+    noOpenMatch: similar.length === 0,
+    rawText: String(rawText || '').slice(0, 1500),
+  });
 };
 
 // รูปที่พักไว้กับ "แจ้งปิดงาน" ที่รอเลือกงาน: เลือกงานแล้วค่อยใส่ (1 รูป = ใส่เลย, หลายรูป = ไปคิวเลือกรูป)
@@ -902,6 +1068,23 @@ lineRouter.post('/pending-closes/:id/choose', async (req, res) => {
     if (fetchError) throw fetchError;
     if (!pending) return res.status(404).json({ message: 'Pending close not found' });
 
+    const savedType = pending.fields?.jobType === 'แนะนำ' ? 'รีโมท' : pending.fields?.jobType;
+    const jobType = req.body?.jobType || (CLOSE_JOB_TYPES.includes(savedType) ? savedType : null);
+    if (!jobType) return res.status(400).json({ message: 'เลือกลักษณะงานก่อนปิดงาน' }, 400);
+
+    if (req.body?.createNew) {
+      const created = await createAndCloseRequestFromFields({
+        ...pending.fields,
+        jobType,
+        ...(req.body?.customer !== undefined ? { customer: req.body.customer } : {}),
+        ...(req.body?.location !== undefined ? { location: req.body.location } : {}),
+      }, pending.completed_at);
+      await attachImagesToRequest(created, 'completedImage', pending.images, pending.source_group_id);
+      const { error: deleteError } = await supabase.from('line_pending_closes').delete().eq('id', pending.id);
+      if (deleteError) throw deleteError;
+      return res.json({ ok: true, ticket: created.ticket, createdNew: true });
+    }
+
     let request;
     if (req.body?.ticket) {
       // ระบบเดางานผิด/หาไม่เจอ: คนพิมพ์เลขงานเองในเว็บ
@@ -918,9 +1101,6 @@ lineRouter.post('/pending-closes/:id/choose', async (req, res) => {
       request = data;
     }
 
-    const savedType = pending.fields?.jobType === 'แนะนำ' ? 'รีโมท' : pending.fields?.jobType;
-    const jobType = req.body?.jobType || (CLOSE_JOB_TYPES.includes(savedType) ? savedType : null);
-    if (!jobType) return res.status(400).json({ message: 'เลือกลักษณะงานก่อนปิดงาน' });
     await applyClose(request.id, { ...pending.fields, jobType }, pending.completed_at);
     await attachImagesToRequest(request, 'completedImage', pending.images, pending.source_group_id);
 
