@@ -324,7 +324,8 @@ const caseReportKey = (label) => {
   if (/^อาการ/.test(l)) return 'symptom';
   if (/^(ผลการตรวจสอบ|สาเหตุ)/.test(l)) return 'cause';
   if (/^ผลการดำเนิน/.test(l)) return 'result';
-  if (/^(รายละเอียด)?การดำเนินการ|^วิธี(การ)?แก้/.test(l)) return 'action';
+  // "รายละเอียดการดำเนินการ" / "รายละเอียดการแก้ไข" / "การแก้ไข" / "ผลการแก้ไข" / "วิธีแก้ไข" / "แก้ไข"
+  if (/^(รายละเอียด|ผล)?การ(ดำเนินการ|แก้)|^(วิธี|แนวทาง)(การ)?แก้|^แก้ไข/.test(l)) return 'action';
   if (/^(ผู้)?ดำเนินการ$|^ช่าง/.test(l)) return 'assignee';
   if (/^ลักษณะงาน/.test(l)) return 'jobType';
   if (/^(เกี่ยวกับ)?อุปกรณ์/.test(l)) return 'equipment';
